@@ -2,42 +2,39 @@ package com.blank.project.utils;
 
 public class IntegerSync {
     private int value;
-    private final Object object = new Object();
 
     public void inc() {
-        synchronized (object) {
+        synchronized (this) {
             value++;
         }
     }
 
     public int incGet() {
-        synchronized (object) {
-            value++;
+        synchronized (this) {
+            return ++value;
         }
-        return value;
     }
 
     public void dec() {
-        synchronized (object) {
+        synchronized (this) {
             value--;
         }
     }
 
     public int decGet() {
-        synchronized (object) {
-            value--;
+        synchronized (this) {
+            return --value;
         }
-        return value;
     }
 
     public int getSync() {
-        synchronized (object) {
+        synchronized (this) {
             return value;
         }
     }
 
     public void setSync(int value) {
-        synchronized (object) {
+        synchronized (this) {
             this.value = value;
         }
     }

@@ -6,6 +6,7 @@ import com.blank.project.Constants;
 import com.blank.project.models.MapEntry;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -13,7 +14,7 @@ import java.util.ArrayList;
 public class DiskStoredArrayList<T> extends ArrayList<T> {
 
     private final int bufferSize;
-    private String cacheFilePath, cacheIndexFilePath;
+    private String cacheIndexFilePath;
     private RandomAccessFile cacheFile;
     private final ArrayList<MapEntry> mapEntries = new ArrayList<>();
     private final EntryCaches entryCaches = new EntryCaches();
@@ -24,43 +25,44 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
 
     public DiskStoredArrayList(int bufferSize, String cacheFolderPath, String cacheFilePath, String cacheIndexFilePath) {
         this.bufferSize = bufferSize;
-        this.cacheFilePath = cacheFilePath;
         this.cacheIndexFilePath = cacheIndexFilePath;
         final File cacheFolderFile = new File(cacheFolderPath);
         if (!cacheFolderFile.exists()) cacheFolderFile.mkdirs();
         try {
-            cacheFile = new RandomAccessFile(cacheFilePath, "rwd");
-            final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rwd");
-            if (cacheIndexFile.length() > 0) {
-                final byte[] buf = new byte[(int) cacheIndexFile.length()];
-                cacheIndexFile.read(buf);
-                final ArrayList<MapEntry> mapEntryArrayList = (ArrayList<MapEntry>) ObjectHelper.convertFromBytes(buf, null);
-                if (mapEntryArrayList != null)
-                    mapEntries.addAll(mapEntryArrayList);
+            cacheFile = new RandomAccessFile(cacheFilePath, "rw");
+            try (final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rw")) {
+                if (cacheIndexFile.length() > 0) {
+                    final byte[] buf = new byte[(int) cacheIndexFile.length()];
+                    cacheIndexFile.read(buf);
+                    final ArrayList<MapEntry> mapEntryArrayList = (ArrayList<MapEntry>) ObjectHelper.convertFromBytes(buf, null);
+                    if (mapEntryArrayList != null)
+                        mapEntries.addAll(mapEntryArrayList);
+                }
             }
-            cacheIndexFile.close();
         } catch (Exception ex) {
             ex.printStackTrace();
         }
     }
 
     public void loadList(String cacheFolderPath, String cacheFilePath, String cacheIndexFilePath) {
-        if (cacheFilePath != null && cacheFile != null) freeResourcesClose();
-        this.cacheFilePath = cacheFilePath;
+        if (cacheFilePath != null && cacheFile != null) {
+            saveIndex();
+            freeResourcesClose();
+        }
         this.cacheIndexFilePath = cacheIndexFilePath;
         final File cacheFolderFile = new File(cacheFolderPath);
         if (!cacheFolderFile.exists()) cacheFolderFile.mkdirs();
         try {
-            cacheFile = new RandomAccessFile(cacheFilePath, "rwd");
-            final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rwd");
-            if (cacheIndexFile.length() > 0) {
-                final byte[] buf = new byte[(int) cacheIndexFile.length()];
-                cacheIndexFile.read(buf);
-                final ArrayList<MapEntry> mapEntryArrayList = (ArrayList<MapEntry>) ObjectHelper.convertFromBytes(buf, null);
-                if (mapEntryArrayList != null)
-                    mapEntries.addAll(mapEntryArrayList);
+            cacheFile = new RandomAccessFile(cacheFilePath, "rw");
+            try (RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rw")) {
+                if (cacheIndexFile.length() > 0) {
+                    final byte[] buf = new byte[(int) cacheIndexFile.length()];
+                    cacheIndexFile.read(buf);
+                    final ArrayList<MapEntry> mapEntryArrayList = (ArrayList<MapEntry>) ObjectHelper.convertFromBytes(buf, null);
+                    if (mapEntryArrayList != null)
+                        mapEntries.addAll(mapEntryArrayList);
+                }
             }
-            cacheIndexFile.close();
         } catch (Exception ex) {
             ex.printStackTrace();
         }
@@ -103,26 +105,32 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
 
     public boolean addAllElements(@NonNull ArrayList<? extends T> c) {
         synchronized (this) {
-            for (int i = 0; i < c.size(); i++) {
-                final T element = c.get(i);
-                try {
-                    final long startByte;
-                    if (mapEntries.isEmpty())
-                        startByte = 0;
-                    else {
-                        final MapEntry lastMapEntry = mapEntries.get(mapEntries.size() - 1);
-                        startByte = lastMapEntry.getStartByte() + lastMapEntry.getLength();
-                    }
-                    final byte[] bytes = ObjectHelper.convertToBytes((Serializable) element);
-                    cacheFile.seek(startByte);
-                    cacheFile.write(bytes);
-                    entryCaches.add(new EntryCache(mapEntries.size(), element));
-                    if (entryCaches.size() > bufferSize) entryCaches.remove(0);
-                    mapEntries.add(new MapEntry(startByte, bytes.length));
-                } catch (Exception ex) {
-                    ex.printStackTrace();
-                    return false;
+            final int count = c.size();
+            if (count == 0) return true;
+            try {
+                final byte[][] all = new byte[count][];
+                for (int i = 0; i < count; i++)
+                    all[i] = ObjectHelper.convertToBytes((Serializable) c.get(i));
+                final long startByte;
+                if (mapEntries.isEmpty())
+                    startByte = 0;
+                else {
+                    final MapEntry lastMapEntry = mapEntries.get(mapEntries.size() - 1);
+                    startByte = lastMapEntry.getStartByte() + lastMapEntry.getLength();
                 }
+                cacheFile.seek(startByte);
+                for (int i = 0; i < count; i++)
+                    cacheFile.write(all[i]);
+                long entryStart = startByte;
+                for (int i = 0; i < count; i++) {
+                    entryCaches.add(new EntryCache(mapEntries.size(), c.get(i)));
+                    if (entryCaches.size() > bufferSize) entryCaches.remove(0);
+                    mapEntries.add(new MapEntry(entryStart, all[i].length));
+                    entryStart += all[i].length;
+                }
+            } catch (Exception ex) {
+                ex.printStackTrace();
+                return false;
             }
         }
         return true;
@@ -143,10 +151,8 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
                     entryCaches.add(new EntryCache(index, entry));
                     if (entryCaches.size() > bufferSize) entryCaches.remove(0);
                 } else {
-                    for (int i = index; i < mapEntries.size(); i++) {
-                        mapEntries.remove(i);
-                        i--;
-                    }
+                    mapEntries.subList(index, mapEntries.size()).clear();
+                    entryCaches.removeUntil(index);
                     saveIndex();
                 }
                 return entry;
@@ -212,36 +218,7 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
                 mapEntryLocal.setStartByte(mapEntryLocal.getStartByte() - mapEntry.getLength());
             }
             try {
-                cacheFile.close();
-                final File fileCache = new File(cacheFilePath);
-                final File fileTmp = new File(cacheFilePath + "t");
-                if (fileCache.renameTo(fileTmp)) {
-                    cacheFile = new RandomAccessFile(fileCache, "rwd");
-                    final RandomAccessFile fileTmpData = new RandomAccessFile(fileTmp, "rwd");
-                    final byte[] buf = new byte[Constants.FILE_BUFFER_LENGTH];
-                    int bytesRead;
-                    long allBytes = mapEntry.getStartByte();
-                    while ((bytesRead = fileTmpData.read(buf)) != -1) {
-                        allBytes -= bytesRead;
-                        if (allBytes > 0)
-                            cacheFile.write(buf, 0, bytesRead);
-                        else if (allBytes == 0) {
-                            cacheFile.write(buf, 0, bytesRead);
-                            fileTmpData.seek(mapEntry.getStartByte() + mapEntry.getLength());
-                            while ((bytesRead = fileTmpData.read(buf)) != -1)
-                                cacheFile.write(buf, 0, bytesRead);
-                            break;
-                        } else {
-                            cacheFile.write(buf, 0, (int) (bytesRead + allBytes));
-                            fileTmpData.seek(mapEntry.getStartByte() + mapEntry.getLength());
-                            while ((bytesRead = fileTmpData.read(buf)) != -1)
-                                cacheFile.write(buf, 0, bytesRead);
-                            break;
-                        }
-                    }
-                    fileTmpData.close();
-                    fileTmp.delete();
-                }
+                moveTail(mapEntry.getStartByte() + mapEntry.getLength(), mapEntry.getStartByte());
             } catch (Exception e) {
                 e.printStackTrace();
             }
@@ -249,60 +226,58 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
         return null;
     }
 
+    private void moveTail(long from, long to) throws IOException {
+        if (from == to) return;
+        final long tailLength = Math.max(0, cacheFile.length() - from);
+        if (tailLength > 0) {
+            final byte[] buf = new byte[(int) Math.min(Constants.FILE_BUFFER_LENGTH, tailLength)];
+            long remaining = tailLength;
+            if (to < from) {
+                while (remaining > 0) {
+                    final int n = (int) Math.min(buf.length, remaining);
+                    final long offset = tailLength - remaining;
+                    cacheFile.seek(from + offset);
+                    if (cacheFile.read(buf, 0, n) != n)
+                        throw new IOException("Unexpected end of data file");
+                    cacheFile.seek(to + offset);
+                    cacheFile.write(buf, 0, n);
+                    remaining -= n;
+                }
+            } else {
+                while (remaining > 0) {
+                    final int n = (int) Math.min(buf.length, remaining);
+                    final long offset = remaining - n;
+                    cacheFile.seek(from + offset);
+                    if (cacheFile.read(buf, 0, n) != n)
+                        throw new IOException("Unexpected end of data file");
+                    cacheFile.seek(to + offset);
+                    cacheFile.write(buf, 0, n);
+                    remaining -= n;
+                }
+            }
+        }
+        if (to < from) cacheFile.setLength(to + tailLength);
+    }
+
     public boolean replaceElement(int index, T t) {
         synchronized (this) {
-            entryCaches.replaceElement(index, t);
             final MapEntry mapEntry = mapEntries.get(index);
             if (mapEntry == null) return false;
             try {
-                cacheFile.close();
-                final File fileCache = new File(cacheFilePath);
-                final File fileTmp = new File(cacheFilePath + "t");
-                if (fileCache.renameTo(fileTmp)) {
-                    cacheFile = new RandomAccessFile(fileCache, "rwd");
-                    final RandomAccessFile fileTmpData = new RandomAccessFile(fileTmp, "rwd");
-                    final byte[] buf = new byte[Constants.FILE_BUFFER_LENGTH];
-                    int bytesRead;
-                    long allBytes = mapEntry.getStartByte();
-                    while ((bytesRead = fileTmpData.read(buf)) != -1) {
-                        allBytes -= bytesRead;
-                        if (allBytes > 0)
-                            cacheFile.write(buf, 0, bytesRead);
-                        else if (allBytes == 0) {
-                            cacheFile.write(buf, 0, bytesRead);
-                            final byte[] bytes = ObjectHelper.convertToBytes((Serializable) t);
-                            cacheFile.write(bytes);
-                            fileTmpData.seek(mapEntry.getStartByte() + mapEntry.getLength());
-                            while ((bytesRead = fileTmpData.read(buf)) != -1)
-                                cacheFile.write(buf, 0, bytesRead);
-                            mapEntry.setLength(bytes.length);
-                            long filePosition = mapEntry.getStartByte() + mapEntry.getLength();
-                            for (int i = index + 1; i < mapEntries.size(); i++) {
-                                final MapEntry mapEntryLocal = mapEntries.get(i);
-                                mapEntryLocal.setStartByte(filePosition);
-                                filePosition = filePosition + mapEntryLocal.getLength();
-                            }
-                            break;
-                        } else {
-                            cacheFile.write(buf, 0, (int) (bytesRead + allBytes));
-                            final byte[] bytes = ObjectHelper.convertToBytes((Serializable) t);
-                            cacheFile.write(bytes);
-                            fileTmpData.seek(mapEntry.getStartByte() + mapEntry.getLength());
-                            while ((bytesRead = fileTmpData.read(buf)) != -1)
-                                cacheFile.write(buf, 0, bytesRead);
-                            mapEntry.setLength(bytes.length);
-                            long filePosition = mapEntry.getStartByte() + mapEntry.getLength();
-                            for (int i = index + 1; i < mapEntries.size(); i++) {
-                                final MapEntry mapEntryLocal = mapEntries.get(i);
-                                mapEntryLocal.setStartByte(filePosition);
-                                filePosition = filePosition + mapEntryLocal.getLength();
-                            }
-                            break;
-                        }
+                final byte[] bytes = ObjectHelper.convertToBytes((Serializable) t);
+                final int oldLength = mapEntry.getLength();
+                moveTail(mapEntry.getStartByte() + oldLength, mapEntry.getStartByte() + bytes.length);
+                cacheFile.seek(mapEntry.getStartByte());
+                cacheFile.write(bytes);
+                mapEntry.setLength(bytes.length);
+                final long delta = bytes.length - oldLength;
+                if (delta != 0) {
+                    for (int i = index + 1; i < mapEntries.size(); i++) {
+                        final MapEntry mapEntryLocal = mapEntries.get(i);
+                        mapEntryLocal.setStartByte(mapEntryLocal.getStartByte() + delta);
                     }
-                    fileTmpData.close();
-                    fileTmp.delete();
                 }
+                entryCaches.replaceElement(index, t);
             } catch (Exception ex) {
                 ex.printStackTrace();
                 return false;
@@ -312,13 +287,18 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
     }
 
     public void saveIndex() {
-        try {
-            final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rwd");
-            cacheIndexFile.setLength(0);
-            cacheIndexFile.write(ObjectHelper.convertToBytes(mapEntries));
-            cacheIndexFile.close();
-        } catch (Exception e) {
-            e.printStackTrace();
+        synchronized (this) {
+            try {
+                final File tmp = new File(cacheIndexFilePath + ".tmp");
+                try (RandomAccessFile out = new RandomAccessFile(tmp, "rw")) {
+                    out.setLength(0);
+                    out.write(ObjectHelper.convertToBytes(mapEntries));
+                }
+                if (!tmp.renameTo(new File(cacheIndexFilePath)))
+                    throw new IOException("Cannot replace " + cacheIndexFilePath);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
         }
     }
 
@@ -329,7 +309,7 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
             entryCaches.clear();
             try {
                 cacheFile.setLength(0);
-                final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rwd");
+                final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rw");
                 cacheIndexFile.setLength(0);
                 cacheIndexFile.close();
             } catch (Exception e) {
@@ -344,7 +324,7 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
         try {
             cacheFile.setLength(0);
             cacheFile.close();
-            final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rwd");
+            final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rw");
             cacheIndexFile.setLength(0);
             cacheIndexFile.close();
         } catch (Exception e) {
@@ -353,15 +333,14 @@ public class DiskStoredArrayList<T> extends ArrayList<T> {
     }
 
     public void close() {
-        entryCaches.clear();
-        try {
-            cacheFile.close();
-            final RandomAccessFile cacheIndexFile = new RandomAccessFile(cacheIndexFilePath, "rwd");
-            cacheIndexFile.setLength(0);
-            cacheIndexFile.write(ObjectHelper.convertToBytes(mapEntries));
-            cacheIndexFile.close();
-        } catch (Exception e) {
-            e.printStackTrace();
+        synchronized (this) {
+            entryCaches.clear();
+            try {
+                cacheFile.close();
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+            saveIndex();
         }
     }
 
